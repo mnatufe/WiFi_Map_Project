@@ -1,27 +1,36 @@
-#Version 1.0.0
+#Version 1.1.0
 #Infer RSSI between measured positions for more granular mapping of WiFi signal strength in a given area,
-#then infer the best permanent placement of the WiFi access point.
+#infer the best permanent placement of the WiFi access point, and draw a heat map.
 #Input CSV columns: x, y, avg_rssi, rssi_ESP32_1..3, timestamp (unix seconds).
-#Output heat map as 'heatmap.png' and updated CSV with inferred rows added.
+#Only x, y and avg_rssi are used for modelling; the other columns are kept untouched for debugging/analysis.
+import os
+import sys
 import numpy as np
 import pandas as pd
 from scipy.optimize import least_squares
-import os
+from scipy.ndimage import binary_fill_holes
 import matplotlib
 if not os.environ.get('DISPLAY'):
     matplotlib.use('Agg')                  # headless Pi: just save the image
 import matplotlib.pyplot as plt
 from matplotlib.colors import LinearSegmentedColormap
 
-CSV_PATH = 'position.csv'
+CSV_PATH = sys.argv[1] if len(sys.argv) > 1 else 'position.csv'
+HEATMAP_PATH = os.path.splitext(CSV_PATH)[0] + '_heatmap.png'
 RSSI_COL = 'avg_rssi'
+
+#Position noise filter (trilaterated positions jump when one ESP32 reading changes)
+MAX_SPEED = 1.0            # m/s, fastest the Pi really moves
+POS_NOISE = 0.4            # metres, position jitter allowed on top of MAX_SPEED * dt
+REACQUIRE = 5              # consecutive mutually-consistent readings needed to accept a new location
+
 STEP_SIZE = 0.10           # metres, spacing of inferred points along each path segment
-MAX_JUMP = 3.0             # metres, a point this far from BOTH neighbours is a position glitch
 ROOM_HEIGHT = 2.7          # metres, max height of room (AP mounted at ceiling)
 PI_HEIGHT = 1.0            # metres, height of the roaming Pi's antenna
-GRID_RES = 0.10            # metres, resolution of candidate-placement grid
+GRID_RES = 0.10            # metres, resolution of AP-placement search
+COVERAGE_PCTL = 10         # optimise the signal at this percentile of the area (robust "worst case")
 MIN_DIST = 0.5             # metres, avoid log10(0) near the AP
-HEATMAP_PATH = 'heatmap.png'
+
 RSSI_RED = -75             # dBm at or below this is full red
 RSSI_GREEN = -55           # dBm at or above this is full green (yellow is halfway between)
 MAP_RES = 0.05             # metres, pixel size of the rendered heat map
@@ -29,21 +38,40 @@ SMOOTH_BW = 0.25           # metres, how far each reading's influence spreads on
 MAX_GAP = 0.6              # metres, blank out map areas further than this from any surveyed point
 
 df = pd.read_csv(CSV_PATH)
-#If this script already ran, drop previously inferred rows so they don't compound
+#If this script already ran, drop previously inferred rows / flags so they don't compound
 if 'interpolated' in df.columns:
     df = df[~df['interpolated'].astype(bool)].drop(columns='interpolated')
+df = df.drop(columns=['position_rejected'], errors='ignore')
 df = df.sort_values('timestamp', kind='stable').reset_index(drop=True)
-
-
-#--- Clean: flag position glitches (single-sample spikes, e.g. x=-12.77) ---
 xy_all = df[['x', 'y']].to_numpy(dtype=float)
-step = np.hypot(*np.diff(xy_all, axis=0).T)
-jump_prev = np.r_[np.inf, step]
-jump_next = np.r_[step, np.inf]
-glitch = (jump_prev > MAX_JUMP) & (jump_next > MAX_JUMP)
-clean = df[~glitch].reset_index(drop=True)
-print(f'Ignoring {glitch.sum()} glitched position(s): '
-      f'{df.loc[glitch, ["x", "y"]].to_numpy().tolist()}')
+ts_all = df['timestamp'].to_numpy(dtype=float)
+
+
+#--- Clean: speed-gate the track to drop position jumps ---
+#A reading is accepted if it is reachable from the last accepted reading at MAX_SPEED (+ POS_NOISE).
+#If the Pi really did end up somewhere else, REACQUIRE consistent readings in a row there re-start the
+#track; a new track segment begins at that point so no fake path is drawn across the jump.
+def reachable(i, j):
+    dt = max(ts_all[j] - ts_all[i], 0.0)
+    return np.hypot(*(xy_all[j] - xy_all[i])) <= MAX_SPEED * dt + POS_NOISE
+
+accepted = np.zeros(len(df), bool)
+seg_start = np.zeros(len(df), bool)
+last, pending = None, []
+for i in range(len(df)):
+    if last is not None and reachable(last, i):
+        accepted[i], last, pending = True, i, []
+        continue
+    pending = pending + [i] if pending and reachable(pending[-1], i) else [i]
+    if len(pending) >= REACQUIRE:
+        accepted[pending] = True
+        seg_start[pending[0]] = True
+        last, pending = pending[-1], []
+
+clean = df[accepted].reset_index(drop=True)
+clean_seg = np.cumsum(seg_start[accepted])
+print(f'Position filter: kept {accepted.sum()} of {len(df)} readings, '
+      f'{seg_start.sum()} track segment(s)')
 
 xy = clean[['x', 'y']].to_numpy(dtype=float)
 rssi = clean[RSSI_COL].to_numpy(dtype=float)
@@ -65,74 +93,87 @@ print(f'Path-loss fit: P0={p0:.1f} dBm, n={n_exp:.2f}, strongest-signal centre a
       f'MAE={np.mean(np.abs(residuals)):.2f} dB')
 
 
-#--- Infer RSSI between each pair of consecutive positions and write to CSV ---
-#Points are spaced STEP_SIZE apart along each segment (none for repeated/near-identical positions).
+#--- Infer RSSI between consecutive accepted positions (same track segment) and write to CSV ---
 #Each inferred value = path-loss prediction + residual linearly blended between the two endpoints,
 #so values pass exactly through the measured readings and follow the physics in between.
 new_rows = []
 for i in range(len(clean) - 1):
+    if clean_seg[i] != clean_seg[i + 1]:
+        continue                                   # never interpolate across a rejected jump
     seg_len = np.hypot(*(xy[i + 1] - xy[i]))
     n_new = int(seg_len // STEP_SIZE) - (seg_len % STEP_SIZE < 1e-9)   # points strictly inside the segment
+    ts0, ts1 = clean.at[i, 'timestamp'], clean.at[i + 1, 'timestamp']
     for k in range(1, n_new + 1):
         t = k / (n_new + 1)
         pt = (1 - t) * xy[i] + t * xy[i + 1]
         pred = path_loss(fit.x, pt[None, :])[0] + (1 - t) * residuals[i] + t * residuals[i + 1]
-        ts0, ts1 = clean.at[i, 'timestamp'], clean.at[i + 1, 'timestamp']
         new_rows.append({'x': round(pt[0], 2), 'y': round(pt[1], 2), RSSI_COL: round(pred, 1),
-                         'timestamp': round(ts0 + t * (ts1 - ts0), 3), 'interpolated': True})
+                         'timestamp': round(ts0 + t * (ts1 - ts0), 3),
+                         'interpolated': True, 'position_rejected': False})
 
-orig = df.assign(interpolated=False)          # keeps glitch rows + ESP32 debug columns as-is
+orig = df.assign(interpolated=False, position_rejected=~accepted)   # all readings kept, rejects flagged
 dense = (pd.concat([orig, pd.DataFrame(new_rows)], ignore_index=True)
-           .sort_values('timestamp', kind='stable')[list(df.columns) + ['interpolated']])
+           .sort_values('timestamp', kind='stable')[list(df.columns) + ['interpolated', 'position_rejected']])
 dense.to_csv(CSV_PATH, index=False)
-print(f'Wrote {len(dense)} rows ({len(new_rows)} inferred) to {CSV_PATH}')
+print(f'Wrote {len(dense)} rows ({len(new_rows)} inferred, {(~accepted).sum()} flagged position_rejected) '
+      f'to {CSV_PATH}')
+
+good = dense[~dense['position_rejected'].astype(bool)]
+gp = good[['x', 'y']].to_numpy(float)
+gres = good[RSSI_COL].to_numpy(float) - path_loss(fit.x, gp)
+
+
+#--- Surveyed-area mask: within MAX_GAP of a good point, with enclosed holes filled ---
+def surveyed_grid(res):
+    gx = np.arange(gp[:, 0].min() - MAX_GAP, gp[:, 0].max() + MAX_GAP + res, res)
+    gy = np.arange(gp[:, 1].min() - MAX_GAP, gp[:, 1].max() + MAX_GAP + res, res)
+    GX, GY = np.meshgrid(gx, gy)
+    cells = np.c_[GX.ravel(), GY.ravel()]
+    near = np.zeros(len(cells), bool)
+    for j in range(0, len(cells), 2000):           # chunked to keep memory low on a Pi
+        c = cells[j:j + 2000]
+        d2 = (c[:, None, 0] - gp[None, :, 0])**2 + (c[:, None, 1] - gp[None, :, 1])**2
+        near[j:j + 2000] = d2.min(axis=1) <= MAX_GAP**2
+    mask = binary_fill_holes(near.reshape(GX.shape))
+    return gx, gy, GX, GY, mask
 
 
 #--- Determine permanent placement of WiFi access point ---
-#Search a grid over the surveyed area for the AP spot that maximises the WORST predicted RSSI
-#across every surveyed position (best coverage of weak spots), using the fitted P0 and n.
-pts = np.unique(np.round(np.r_[xy, dense.loc[dense['interpolated'], ['x', 'y']].to_numpy(float)], 2), axis=0)
-gx = np.arange(pts[:, 0].min(), pts[:, 0].max() + GRID_RES, GRID_RES)
-gy = np.arange(pts[:, 1].min(), pts[:, 1].max() + GRID_RES, GRID_RES)
-cx, cy = np.meshgrid(gx, gy)
-cand = np.c_[cx.ravel(), cy.ravel()]
-
+#Candidates and coverage targets are cells of the surveyed area (area-weighted, so places where the Pi
+#lingered don't count extra). Pick the spot that maximises the COVERAGE_PCTL-th percentile predicted
+#RSSI over the area - a robust worst case that a single far-off reading can't drag around.
+_, _, AX, AY, amask = surveyed_grid(GRID_RES)
+cells = np.c_[AX[amask], AY[amask]]
 dz = ROOM_HEIGHT - PI_HEIGHT
-worst = np.empty(len(cand))
-mean = np.empty(len(cand))
-for j in range(0, len(cand), 2000):           # chunked to keep memory low on a Pi
-    c = cand[j:j + 2000]
-    d = np.sqrt((pts[None, :, 0] - c[:, None, 0])**2 + (pts[None, :, 1] - c[:, None, 1])**2 + dz**2)
+low = np.empty(len(cells))
+mean = np.empty(len(cells))
+for j in range(0, len(cells), 500):
+    c = cells[j:j + 500]
+    d = np.sqrt((cells[None, :, 0] - c[:, None, 0])**2 + (cells[None, :, 1] - c[:, None, 1])**2 + dz**2)
     pred = p0 - 10 * n_exp * np.log10(np.maximum(d, MIN_DIST))
-    worst[j:j + 2000] = pred.min(axis=1)
-    mean[j:j + 2000] = pred.mean(axis=1)
-best = np.lexsort((-mean, -worst))[0]          # best worst-case, ties broken by average signal
+    low[j:j + 500] = np.percentile(pred, COVERAGE_PCTL, axis=1)
+    mean[j:j + 500] = pred.mean(axis=1)
+best = np.lexsort((-mean, -low))[0]
 
-x_position, y_position = cand[best]
+x_position, y_position = cells[best]
 z_position = ROOM_HEIGHT
 print(f'Recommended AP placement: x={x_position:.2f}, y={y_position:.2f}, z={z_position:.2f} '
-      f'(worst-case RSSI {worst[best]:.1f} dBm, mean {mean[best]:.1f} dBm)')
+      f'({100 - COVERAGE_PCTL}% of area at or above {low[best]:.1f} dBm, mean {mean[best]:.1f} dBm)')
 
 
 #--- Visual output: heat map of measured + inferred RSSI with AP placement ---
-#Each pixel = path-loss prediction + Gaussian-weighted average of nearby residuals (measured and
-#inferred points), so the map is smooth and honours the readings. Pixels further than MAX_GAP from
-#any surveyed point are left blank rather than guessed.
-heat = dense[~dense.index.isin(df.index[glitch])]
-hp = heat[['x', 'y']].to_numpy(float)
-hres = heat[RSSI_COL].to_numpy(float) - path_loss(fit.x, hp)
-mx = np.arange(hp[:, 0].min() - MAX_GAP, hp[:, 0].max() + MAX_GAP + MAP_RES, MAP_RES)
-my = np.arange(hp[:, 1].min() - MAX_GAP, hp[:, 1].max() + MAX_GAP + MAP_RES, MAP_RES)
-GX, GY = np.meshgrid(mx, my)
-pix = np.c_[GX.ravel(), GY.ravel()]
-GZ = np.full(len(pix), np.nan)
-for j in range(0, len(pix), 2000):            # chunked to keep memory low on a Pi
+#Each pixel = path-loss prediction + Gaussian-weighted average of nearby residuals, shown only inside
+#the surveyed area.
+mx, my, GX, GY, mmask = surveyed_grid(MAP_RES)
+pix = np.c_[GX[mmask], GY[mmask]]
+vals = np.empty(len(pix))
+for j in range(0, len(pix), 2000):
     c = pix[j:j + 2000]
-    d2 = (c[:, None, 0] - hp[None, :, 0])**2 + (c[:, None, 1] - hp[None, :, 1])**2
+    d2 = (c[:, None, 0] - gp[None, :, 0])**2 + (c[:, None, 1] - gp[None, :, 1])**2
     w = np.exp(-d2 / (2 * SMOOTH_BW**2))
-    near = d2.min(axis=1) <= MAX_GAP**2
-    GZ[j:j + 2000] = np.where(near, path_loss(fit.x, c) + (w @ hres) / np.maximum(w.sum(axis=1), 1e-12), np.nan)
-GZ = GZ.reshape(GX.shape)
+    vals[j:j + 2000] = path_loss(fit.x, c) + (w @ gres) / np.maximum(w.sum(axis=1), 1e-12)
+GZ = np.full(GX.shape, np.nan)
+GZ[mmask] = vals
 
 rssi_cmap = LinearSegmentedColormap.from_list('rssi', ['#c0392b', '#e67e22', '#f1c40f', '#a4c639', '#27ae60'])
 rssi_cmap.set_bad('#f2f2f2')               # unsurveyed area
