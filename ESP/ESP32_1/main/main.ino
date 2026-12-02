@@ -58,7 +58,8 @@ void sendRssi(void *pvParameters){
     //Convert RSSI values and timestamps to string format for MQTT publishing
     String rssiMsg = "";
     for(uint8_t i = 0; i < QUEUE_SIZE; i++){
-      rssiMsg += String(DEVICE_ID) + "," + String((long long)rssiBatch[i].timestamp) + "," + String(rssiBatch[i].lastRssi) + "\n";
+      //rssiMsg += String(DEVICE_ID) + "," + String((long long)rssiBatch[i].timestamp) + "," + String(rssiBatch[i].lastRssi) + "\n";
+      rssiMsg += String(rssiBatch[i].lastRssi) + "\n"; //Send only RSSI
     }
     //Append device ID to MQTT topic for publishing
     char mqttTopic[100];
