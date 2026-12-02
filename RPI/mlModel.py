@@ -1,5 +1,6 @@
-#Version 1.1.0
-#Infer RSSI between measured positions for more granular mapping of WiFi signal strength in a given area,
+#Version 1.2.0
+#Infer RSSI between measured positions for more granular mapping of WiFi signal strength in a given area
+#(Gaussian process regression on top of a log-distance path-loss model),
 #infer the best permanent placement of the WiFi access point, and draw a heat map.
 #Input CSV columns: x, y, avg_rssi, rssi_ESP32_1..3, timestamp (unix seconds).
 #Only x, y and avg_rssi are used for modelling; the other columns are kept untouched for debugging/analysis.
@@ -9,6 +10,11 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import least_squares
 from scipy.ndimage import binary_fill_holes
+from sklearn.gaussian_process import GaussianProcessRegressor
+from sklearn.gaussian_process.kernels import ConstantKernel, RBF, WhiteKernel
+from sklearn.exceptions import ConvergenceWarning
+import warnings
+warnings.filterwarnings('ignore', category=ConvergenceWarning)   # length scale sitting at the POS_NOISE floor is expected
 import matplotlib
 if not os.environ.get('DISPLAY'):
     matplotlib.use('Agg')                  # headless Pi: just save the image
@@ -20,9 +26,10 @@ HEATMAP_PATH = os.path.splitext(CSV_PATH)[0] + '_heatmap.png'
 RSSI_COL = 'avg_rssi'
 
 #Position noise filter (trilaterated positions jump when one ESP32 reading changes)
-MAX_SPEED = 0.5            # m/s, fastest the Pi really moves
+MAX_SPEED = 1.0            # m/s, fastest the Pi really moves
 POS_NOISE = 0.4            # metres, position jitter allowed on top of MAX_SPEED * dt
 REACQUIRE = 5              # consecutive mutually-consistent readings needed to accept a new location
+MEDIAN_NEIGHBOURS = 6      # passing readings nearest in time whose median position replaces a rejected one's
 
 STEP_SIZE = 0.10           # metres, spacing of inferred points along each path segment
 ROOM_HEIGHT = 2.7          # metres, max height of room (AP mounted at ceiling)
@@ -34,45 +41,58 @@ MIN_DIST = 0.5             # metres, avoid log10(0) near the AP
 RSSI_RED = -75             # dBm at or below this is full red
 RSSI_GREEN = -55           # dBm at or above this is full green (yellow is halfway between)
 MAP_RES = 0.05             # metres, pixel size of the rendered heat map
-SMOOTH_BW = 0.25           # metres, how far each reading's influence spreads on the map
+GP_LENGTH_SCALE = 0.5      # metres, starting guess for how far signal patterns extend (GP learns the real value)
 MAX_GAP = 0.6              # metres, blank out map areas further than this from any surveyed point
 
 df = pd.read_csv(CSV_PATH)
 #If this script already ran, drop previously inferred rows / flags so they don't compound
 if 'interpolated' in df.columns:
     df = df[~df['interpolated'].astype(bool)].drop(columns='interpolated')
-df = df.drop(columns=['position_rejected'], errors='ignore')
+#Restore raw positions of readings corrected on a previous run, then drop old flags
+if 'raw_x' in df.columns:
+    fixed = df['raw_x'].notna()
+    df.loc[fixed, 'x'] = df.loc[fixed, 'raw_x']
+    df.loc[fixed, 'y'] = df.loc[fixed, 'raw_y']
+df = df.drop(columns=['position_rejected', 'position_corrected', 'raw_x', 'raw_y', 'rssi_std'], errors='ignore')
 df = df.sort_values('timestamp', kind='stable').reset_index(drop=True)
 xy_all = df[['x', 'y']].to_numpy(dtype=float)
 ts_all = df['timestamp'].to_numpy(dtype=float)
 
 
-#--- Clean: speed-gate the track to drop position jumps ---
-#A reading is accepted if it is reachable from the last accepted reading at MAX_SPEED (+ POS_NOISE).
-#If the Pi really did end up somewhere else, REACQUIRE consistent readings in a row there re-start the
-#track; a new track segment begins at that point so no fake path is drawn across the jump.
-def reachable(i, j):
-    dt = max(ts_all[j] - ts_all[i], 0.0)
-    return np.hypot(*(xy_all[j] - xy_all[i])) <= MAX_SPEED * dt + POS_NOISE
+#--- Clean: speed-gate the track, then move rejected readings to a median position ---
+#A reading passes if it is reachable from the last passing reading at MAX_SPEED (+ POS_NOISE).
+#If the Pi really did end up somewhere else, REACQUIRE consistent readings in a row there re-start the track.
+#Readings that fail keep their RSSI, but their position is replaced by the median x and y of the
+#MEDIAN_NEIGHBOURS passing readings closest in time, so they are corrected rather than thrown away.
+#(Using only passing readings stops a burst of bad positions from dragging the median out with it.)
+def reachable(p, q, dt):
+    return np.hypot(*(q - p)) <= MAX_SPEED * max(dt, 0.0) + POS_NOISE
 
 accepted = np.zeros(len(df), bool)
-seg_start = np.zeros(len(df), bool)
 last, pending = None, []
 for i in range(len(df)):
-    if last is not None and reachable(last, i):
+    if last is not None and reachable(xy_all[last], xy_all[i], ts_all[i] - ts_all[last]):
         accepted[i], last, pending = True, i, []
         continue
-    pending = pending + [i] if pending and reachable(pending[-1], i) else [i]
+    if pending and reachable(xy_all[pending[-1]], xy_all[i], ts_all[i] - ts_all[pending[-1]]):
+        pending.append(i)
+    else:
+        pending = [i]
     if len(pending) >= REACQUIRE:
         accepted[pending] = True
-        seg_start[pending[0]] = True
         last, pending = pending[-1], []
 
-clean = df[accepted].reset_index(drop=True)
-clean_seg = np.cumsum(seg_start[accepted])
-print(f'Position filter: kept {accepted.sum()} of {len(df)} readings, '
-      f'{seg_start.sum()} track segment(s)')
+corrected = ~accepted
+acc_idx = np.flatnonzero(accepted)
+xy_used = xy_all.copy()
+for i in np.flatnonzero(corrected):
+    nearest = acc_idx[np.argsort(np.abs(ts_all[acc_idx] - ts_all[i]), kind='stable')[:MEDIAN_NEIGHBOURS]]
+    xy_used[i] = np.median(xy_all[nearest], axis=0)
+print(f'Position filter: {accepted.sum()} of {len(df)} readings passed, '
+      f'{corrected.sum()} moved to their local median position')
 
+clean = df.copy()
+clean[['x', 'y']] = np.round(xy_used, 2)
 xy = clean[['x', 'y']].to_numpy(dtype=float)
 rssi = clean[RSSI_COL].to_numpy(dtype=float)
 
@@ -85,42 +105,70 @@ def path_loss(params, pts):
     return p0 - 10 * n * np.log10(d)
 
 start = np.r_[xy[np.argmax(rssi)], rssi.max(), 2.5]   # start at the strongest reading
+lo_xy, hi_xy = xy.min(axis=0) - 1.0, xy.max(axis=0) + 1.0          # keep the source near the surveyed area
 fit = least_squares(lambda p: path_loss(p, xy) - rssi, start, loss='soft_l1', f_scale=3.0,
-                    bounds=([-np.inf, -np.inf, -100, 1.5], [np.inf, np.inf, 0, 6]))
+                    bounds=([lo_xy[0], lo_xy[1], -90, 1.5], [hi_xy[0], hi_xy[1], -20, 6]))
 ax, ay, p0, n_exp = fit.x
 residuals = rssi - path_loss(fit.x, xy)
 print(f'Path-loss fit: P0={p0:.1f} dBm, n={n_exp:.2f}, strongest-signal centre at ({ax:.2f}, {ay:.2f}), '
       f'MAE={np.mean(np.abs(residuals)):.2f} dB')
 
 
-#--- Infer RSSI between consecutive accepted positions (same track segment) and write to CSV ---
-#Each inferred value = path-loss prediction + residual linearly blended between the two endpoints,
-#so values pass exactly through the measured readings and follow the physics in between.
-new_rows = []
+#--- ML model: Gaussian process regression on the path-loss residuals ---
+#The path-loss curve is the baseline; the GP learns where the room deviates from it (walls, furniture,
+#reflections). RBF = smooth spatial variation (no finer than POS_NOISE, since positions jitter that much),
+#WhiteKernel = measurement noise, so repeated noisy readings
+#at one spot are averaged rather than chased. Hyperparameters are learned by maximising the likelihood.
+kernel = (ConstantKernel(4.0, (0.1, 100.0)) * RBF(GP_LENGTH_SCALE, (POS_NOISE, 5.0))
+          + WhiteKernel(4.0, (0.1, 50.0)))
+gpr = GaussianProcessRegressor(kernel=kernel, normalize_y=True, n_restarts_optimizer=3, random_state=0)
+gpr.fit(xy, residuals)
+print(f'GP kernel learned: {gpr.kernel_}')
+
+def predict_rssi(pts):
+    """Predicted RSSI (dBm) and its standard deviation at an (N, 2) array of x, y positions."""
+    res_mean, res_std = gpr.predict(pts, return_std=True)
+    return path_loss(fit.x, pts) + res_mean, res_std
+
+pred_meas, _ = predict_rssi(xy)
+print(f'GP model MAE on measured readings: {np.mean(np.abs(pred_meas - rssi)):.2f} dB')
+
+
+#--- Infer RSSI between consecutive positions and write to CSV ---
+#Points spaced STEP_SIZE apart along each step of the path (none for repeated positions) get the GP
+#prediction plus its uncertainty (rssi_std, dBm).
+new_pts, new_ts = [], []
 for i in range(len(clean) - 1):
-    if clean_seg[i] != clean_seg[i + 1]:
-        continue                                   # never interpolate across a rejected jump
+    if not reachable(xy[i], xy[i + 1], ts_all[i + 1] - ts_all[i]):
+        continue                                   # never draw a path across an impossible jump
     seg_len = np.hypot(*(xy[i + 1] - xy[i]))
     n_new = int(seg_len // STEP_SIZE) - (seg_len % STEP_SIZE < 1e-9)   # points strictly inside the segment
-    ts0, ts1 = clean.at[i, 'timestamp'], clean.at[i + 1, 'timestamp']
     for k in range(1, n_new + 1):
         t = k / (n_new + 1)
-        pt = (1 - t) * xy[i] + t * xy[i + 1]
-        pred = path_loss(fit.x, pt[None, :])[0] + (1 - t) * residuals[i] + t * residuals[i + 1]
-        new_rows.append({'x': round(pt[0], 2), 'y': round(pt[1], 2), RSSI_COL: round(pred, 1),
-                         'timestamp': round(ts0 + t * (ts1 - ts0), 3),
-                         'interpolated': True, 'position_rejected': False})
+        new_pts.append((1 - t) * xy[i] + t * xy[i + 1])
+        new_ts.append(ts_all[i] + t * (ts_all[i + 1] - ts_all[i]))
 
-orig = df.assign(interpolated=False, position_rejected=~accepted)   # all readings kept, rejects flagged
+new_rows = []
+if new_pts:
+    new_pts = np.array(new_pts)
+    new_mean, new_std = predict_rssi(new_pts)
+    new_rows = pd.DataFrame({'x': new_pts[:, 0].round(2), 'y': new_pts[:, 1].round(2),
+                             RSSI_COL: new_mean.round(1), 'timestamp': np.round(new_ts, 3),
+                             'interpolated': True, 'position_corrected': False,
+                             'rssi_std': new_std.round(2)}).to_dict('records')
+
+#Every reading is kept: x, y hold the position used for the map; raw_x, raw_y keep the original
+#position of corrected readings (restored automatically on the next run).
+orig = clean.assign(interpolated=False, position_corrected=corrected,
+                    raw_x=np.where(corrected, xy_all[:, 0], np.nan),
+                    raw_y=np.where(corrected, xy_all[:, 1], np.nan))
+out_cols = list(df.columns) + ['interpolated', 'position_corrected', 'raw_x', 'raw_y', 'rssi_std']
 dense = (pd.concat([orig, pd.DataFrame(new_rows)], ignore_index=True)
-           .sort_values('timestamp', kind='stable')[list(df.columns) + ['interpolated', 'position_rejected']])
+           .sort_values('timestamp', kind='stable')[out_cols])
 dense.to_csv(CSV_PATH, index=False)
-print(f'Wrote {len(dense)} rows ({len(new_rows)} inferred, {(~accepted).sum()} flagged position_rejected) '
-      f'to {CSV_PATH}')
+print(f'Wrote {len(dense)} rows ({len(new_rows)} inferred, {corrected.sum()} position_corrected) to {CSV_PATH}')
 
-good = dense[~dense['position_rejected'].astype(bool)]
-gp = good[['x', 'y']].to_numpy(float)
-gres = good[RSSI_COL].to_numpy(float) - path_loss(fit.x, gp)
+gp = dense[['x', 'y']].to_numpy(float)          # surveyed positions (measured + inferred) for the map mask
 
 
 #--- Surveyed-area mask: within MAX_GAP of a good point, with enclosed holes filled ---
@@ -162,16 +210,11 @@ print(f'Recommended AP placement: x={x_position:.2f}, y={y_position:.2f}, z={z_p
 
 
 #--- Visual output: heat map of measured + inferred RSSI with AP placement ---
-#Each pixel = path-loss prediction + Gaussian-weighted average of nearby residuals, shown only inside
-#the surveyed area.
+#Each pixel = GP prediction, shown only inside the surveyed area.
 mx, my, GX, GY, mmask = surveyed_grid(MAP_RES)
 pix = np.c_[GX[mmask], GY[mmask]]
-vals = np.empty(len(pix))
-for j in range(0, len(pix), 2000):
-    c = pix[j:j + 2000]
-    d2 = (c[:, None, 0] - gp[None, :, 0])**2 + (c[:, None, 1] - gp[None, :, 1])**2
-    w = np.exp(-d2 / (2 * SMOOTH_BW**2))
-    vals[j:j + 2000] = path_loss(fit.x, c) + (w @ gres) / np.maximum(w.sum(axis=1), 1e-12)
+vals, vals_std = predict_rssi(pix)
+print(f'Heat map uncertainty: median {np.median(vals_std):.1f} dB, max {vals_std.max():.1f} dB')
 GZ = np.full(GX.shape, np.nan)
 GZ[mmask] = vals
 
