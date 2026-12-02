@@ -1,11 +1,11 @@
-//ESP32 Client Code ------ Version 2.3.0
+//ESP32 Client Code ------ Version 2.2.3
 #include <WiFi.h>
 #include <PubSubClient.h>
 #include <stdio.h>
-#include <string.h>
 #include "setup.h"
 #include <time.h>
 #include <Arduino.h>
+#include <math.h>
 
 
 #define QUEUE_SIZE 5
@@ -38,7 +38,7 @@ void logRssi(void *pvParameters){
     rssiVals.timestamp = getCurrentTime(); //Get current time since epoch (seconds)
     xQueueSend(rssiQueue, &rssiVals, portMAX_DELAY); //Send RSSI values and timestamps to queue
 
-    vTaskDelay(50 / portTICK_PERIOD_MS); //Delay for 50 milliseconds
+    vTaskDelay(100 / portTICK_PERIOD_MS); //Delay for 100 milliseconds
   }
 }
 
@@ -57,10 +57,15 @@ void sendRssi(void *pvParameters){
     }
     
     //Convert RSSI values and timestamps to string format for MQTT publishing
-    String rssiMsg = "";
+    //String rssiMsg = "";
+    int32_t rssiValue = 0;
     for(uint8_t i = 0; i < QUEUE_SIZE; i++){
-      rssiMsg += String(DEVICE_ID) + "," + String((long long)rssiBatch[i].timestamp) + "," + String(rssiBatch[i].lastRssi) + "\n";
+      //rssiMsg += String(DEVICE_ID) + "," + String((long long)rssiBatch[i].timestamp) + "," + String(rssiBatch[i].lastRssi) + "\n";
+      //rssiMsg += String(rssiBatch[i].lastRssi) + "\n"; //Send only RSSI
+      rssiValue += rssiBatch[i].lastRssi;
     }
+    int rssiAvg = round(rssiValue/5);
+    String rssiMsg = String(rssiAvg);
     //Append device ID to MQTT topic for publishing
     char mqttTopic[100];
     snprintf(mqttTopic, sizeof(mqttTopic), "esp32/%s/rssi", DEVICE_ID);

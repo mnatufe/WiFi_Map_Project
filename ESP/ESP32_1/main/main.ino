@@ -5,6 +5,7 @@
 #include "setup.h"
 #include <time.h>
 #include <Arduino.h>
+#include <math.h>
 
 
 #define QUEUE_SIZE 5
@@ -56,11 +57,15 @@ void sendRssi(void *pvParameters){
     }
     
     //Convert RSSI values and timestamps to string format for MQTT publishing
-    String rssiMsg = "";
+    //String rssiMsg = "";
+    int32_t rssiValue = 0;
     for(uint8_t i = 0; i < QUEUE_SIZE; i++){
       //rssiMsg += String(DEVICE_ID) + "," + String((long long)rssiBatch[i].timestamp) + "," + String(rssiBatch[i].lastRssi) + "\n";
-      rssiMsg += String(rssiBatch[i].lastRssi) + "\n"; //Send only RSSI
+      //rssiMsg += String(rssiBatch[i].lastRssi) + "\n"; //Send only RSSI
+      rssiValue += rssiBatch[i].lastRssi;
     }
+    int rssiAvg = round(rssiValue/5);
+    String rssiMsg = String(rssiAvg);
     //Append device ID to MQTT topic for publishing
     char mqttTopic[100];
     snprintf(mqttTopic, sizeof(mqttTopic), "esp32/%s/rssi", DEVICE_ID);
