@@ -8,7 +8,7 @@
 
 
 #define QUEUE_SIZE 5
-#define DEVICE_ID "ESP32_1" 
+#define DEVICE_ID "ESP32_3" 
 
 
 //Initialize last message time, WiFi client, and MQTT client

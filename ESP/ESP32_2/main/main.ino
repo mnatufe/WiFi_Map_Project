@@ -1,7 +1,8 @@
-//ESP32 Client Code ------ Version 2.2.3
+//ESP32 Client Code ------ Version 2.3.0
 #include <WiFi.h>
 #include <PubSubClient.h>
 #include <stdio.h>
+#include <string.h>
 #include "setup.h"
 #include <time.h>
 #include <Arduino.h>
