@@ -20,7 +20,7 @@ HEATMAP_PATH = os.path.splitext(CSV_PATH)[0] + '_heatmap.png'
 RSSI_COL = 'avg_rssi'
 
 #Position noise filter (trilaterated positions jump when one ESP32 reading changes)
-MAX_SPEED = 1.0            # m/s, fastest the Pi really moves
+MAX_SPEED = 0.5            # m/s, fastest the Pi really moves
 POS_NOISE = 0.4            # metres, position jitter allowed on top of MAX_SPEED * dt
 REACQUIRE = 5              # consecutive mutually-consistent readings needed to accept a new location
 
