@@ -9,12 +9,10 @@ rssiVal = 0.0
 #store time on prog star
 last_message_time = time.time()
 def calculate_rssi_distance(rssi):
-    '''
     for i in range(len(rssi)):
         if rssi[i] == '-':
             rssi = float(rssi[i:i+4])  # Convert the substring starting from '-' to float
             break
-    '''
     # Constants for the path loss model
     tx_power = -62.5  # RSSI value at 1 meter (in dBm)
     n = 2.8         # Path loss exponent (environmental factor (indoor))
@@ -84,14 +82,12 @@ MAX_AGE = 5          # seconds; ignore distances older than this
 CSV_FILE = "position.csv"
 
 latest = {}          # esp_id -> (distance, rssi, time received)
-'''
 def parse_rssi(rssi):
     # Same parsing as calculate_rssi_distance: number starting at the '-'
     for i in range(len(rssi)):
         if rssi[i] == '-':
             return float(rssi[i:i+4])
     return float(rssi)
-'''
 def trilaterate(anchors, dists):
     (x1, y1), (x2, y2), (x3, y3) = anchors
     r1, r2, r3 = dists
@@ -155,8 +151,7 @@ def callback_rssi(client, userdata, msg):
 
     rssi = msg.payload.decode('utf-8')
     distance = calculate_rssi_distance(rssi)
-    #latest[esp_id] = (distance, parse_rssi(rssi), time.time())
-    latest[esp_id] = (distance, rssi, time.time())
+    latest[esp_id] = (distance, parse_rssi(rssi), time.time())
     print(f"{esp_id}: RSSI {rssi} -> {distance:.2f} m")
 
     # Only use readings that are recent enough
