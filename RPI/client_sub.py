@@ -109,6 +109,42 @@ def save_position(x, y, avg_rssi, rssis):
         rssi_vals = ",".join(f"{r:.1f}" for r in rssis)
         f.write(f"{x:.2f},{y:.2f},{avg_rssi:.1f},{rssi_vals},{time.time():.2f}\n")
 
+# ---------------- Coverage buzzer (MH-FMD) ----------------
+# Wiring, Raspberry Pi 4 (physical pin numbers on the 40-pin header):
+#   MH-FMD VCC -> pin 1  (3.3V)  Use 3.3V, not 5V: the module is active-low, and a 3.3V GPIO
+#                                can't reliably switch it off when the module runs on 5V.
+#   MH-FMD GND -> pin 9  (GND)
+#   MH-FMD I/O -> pin 11 (GPIO17)
+from gpiozero import Buzzer
+
+BUZZER_PIN = 17           # BCM numbering (= physical pin 11)
+READINGS_PER_ESP = 50     # positions needed in each ESP's area before coverage counts as sufficient
+BEEP_INTERVAL = 1.0       # seconds between "keep going" beeps
+
+buzzer = Buzzer(BUZZER_PIN, active_high=False, initial_value=False)   # MH-FMD sounds when I/O is LOW
+coverage = {esp_id: 0 for esp_id in ANCHORS}
+coverage_done = False
+last_beep_time = 0.0
+
+def update_coverage_buzzer(x, y):
+    """Count each position towards the area of the nearest ESP. Short beep (at most once per
+    BEEP_INTERVAL) while any ESP area still needs readings; two beeps once every area has enough."""
+    global coverage_done, last_beep_time
+    if coverage_done:
+        return
+    nearest = min(ANCHORS, key=lambda k: (x - ANCHORS[k][0])**2 + (y - ANCHORS[k][1])**2)
+    coverage[nearest] += 1
+
+    if all(c >= READINGS_PER_ESP for c in coverage.values()):
+        coverage_done = True
+        buzzer.beep(on_time=0.2, off_time=0.15, n=2, background=True)
+        print(f"Coverage sufficient: {coverage}")
+    elif time.time() - last_beep_time >= BEEP_INTERVAL:
+        last_beep_time = time.time()
+        buzzer.beep(on_time=0.05, off_time=0.05, n=1, background=True)
+        needed = {k: READINGS_PER_ESP - c for k, c in coverage.items() if c < READINGS_PER_ESP}
+        print(f"More readings needed near: {needed}")
+
 def callback_rssi(client, userdata, msg):
     esp_id = msg.topic.split("/")[1]
     if esp_id not in ANCHORS:
@@ -132,6 +168,7 @@ def callback_rssi(client, userdata, msg):
     avg_rssi = sum(rssis) / len(rssis)
     print(f"Position: x = {x:.2f} m, y = {y:.2f} m, avg RSSI = {avg_rssi:.1f} dBm")
     save_position(x, y, avg_rssi, rssis)
+    update_coverage_buzzer(x, y)
 
 # ------------------------------------------------------
 
