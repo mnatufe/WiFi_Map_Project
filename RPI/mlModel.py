@@ -1,4 +1,4 @@
-#Version 0.8.0
+#Version 0.9.0
 #Infer RSSI between measured positions for more granular mapping of WiFi signal strength in a given area
 #(Gaussian process regression on top of a log-distance path-loss model),
 #infer the best permanent placement of the WiFi access point, and draw a heat map.
@@ -35,10 +35,11 @@ STEP_SIZE = 0.10           # metres, spacing of inferred points along each path 
 ROOM_HEIGHT = 2.7          # metres, max height of room (AP mounted at ceiling)
 ANCHORS = {                # ESP32 positions in metres (also mark out the room for AP placement)
     'ESP32_1': (0.0, 0.0),
-    'ESP32_2': (0.0, 4.72),
+    'ESP32_2': (0.0, 4.72),    # must match ANCHORS in client_sub.py
     'ESP32_3': (3.95, 0.0),
 }
-UNCERTAINTY_WEIGHT = 0.0   # >0 prefers well-measured spots: score = predicted RSSI - weight * rssi_std
+UNCERTAINTY_WEIGHT = 1.0   # prefer well-measured spots: score = predicted RSSI - weight * rssi_std
+PLACE_RADIUS = 0.3         # metres, AP may only go within this distance of a measured reading
 MIN_DIST = 0.5             # metres, avoid log10(0) near the AP
 
 RSSI_RED = -75             # dBm at or below this is full red
@@ -163,7 +164,7 @@ if new_pts:
 
 #Every reading is kept: x, y hold the position used for the map; raw_x, raw_y keep the original
 #position of corrected readings (restored automatically on the next run).
-orig = clean.assign(interpolated=False, position_corrected=corrected,
+orig = clean.assign(interpolated=False, position_corrected=corrected, rssi_std=np.nan,
                     raw_x=np.where(corrected, xy_all[:, 0], np.nan),
                     raw_y=np.where(corrected, xy_all[:, 1], np.nan))
 out_cols = list(df.columns) + ['interpolated', 'position_corrected', 'raw_x', 'raw_y', 'rssi_std']
@@ -201,15 +202,22 @@ GZ[mmask] = vals
 
 #--- Determine permanent placement of WiFi access point ---
 #Place the AP where the GP-predicted average RSSI is highest, i.e. the best-signal spot on the heat map.
-#Only spots inside the room (the rectangle the ESP32s mark out) and inside the surveyed area are
-#considered. The GP has already smoothed out single noisy readings, so one lucky reading can't win.
+#Only spots inside the room (the ESP32 rectangle) and within PLACE_RADIUS of an actual measured reading
+#are considered, so the AP never lands in an extrapolated edge of the map. Each spot's prediction is
+#lowered by UNCERTAINTY_WEIGHT x its uncertainty, so a strong but thinly measured spot doesn't win.
 anc = np.array(list(ANCHORS.values()), dtype=float)
 room_lo, room_hi = anc.min(axis=0), anc.max(axis=0)
 in_room = np.all((pix >= room_lo) & (pix <= room_hi), axis=1)
-if not in_room.any():
-    print('Warning: no surveyed area inside the ESP32 rectangle; searching the whole surveyed area')
-    in_room[:] = True
-score = np.where(in_room, vals - UNCERTAINTY_WEIGHT * vals_std, -np.inf)
+near_meas = np.zeros(len(pix), bool)
+for j in range(0, len(pix), 2000):
+    c = pix[j:j + 2000]
+    d2 = (c[:, None, 0] - xy[None, :, 0])**2 + (c[:, None, 1] - xy[None, :, 1])**2
+    near_meas[j:j + 2000] = d2.min(axis=1) <= PLACE_RADIUS**2
+allowed = in_room & near_meas
+if not allowed.any():
+    print('Warning: no measured readings inside the ESP32 rectangle; searching near all readings')
+    allowed = near_meas
+score = np.where(allowed, vals - UNCERTAINTY_WEIGHT * vals_std, -np.inf)
 best = np.argmax(score)
 
 x_position, y_position = pix[best]
