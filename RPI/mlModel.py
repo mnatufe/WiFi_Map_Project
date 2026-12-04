@@ -1,4 +1,4 @@
-#Version 1.2.0
+#Version 0.8.0
 #Infer RSSI between measured positions for more granular mapping of WiFi signal strength in a given area
 #(Gaussian process regression on top of a log-distance path-loss model),
 #infer the best permanent placement of the WiFi access point, and draw a heat map.
@@ -33,14 +33,18 @@ MEDIAN_NEIGHBOURS = 6      # passing readings nearest in time whose median posit
 
 STEP_SIZE = 0.10           # metres, spacing of inferred points along each path segment
 ROOM_HEIGHT = 2.7          # metres, max height of room (AP mounted at ceiling)
-PI_HEIGHT = 1.0            # metres, height of the roaming Pi's antenna
-GRID_RES = 0.10            # metres, resolution of AP-placement search
-COVERAGE_PCTL = 10         # optimise the signal at this percentile of the area (robust "worst case")
+ANCHORS = {                # ESP32 positions in metres (also mark out the room for AP placement)
+    'ESP32_1': (0.0, 0.0),
+    'ESP32_2': (0.0, 4.72),
+    'ESP32_3': (3.95, 0.0),
+}
+UNCERTAINTY_WEIGHT = 0.0   # >0 prefers well-measured spots: score = predicted RSSI - weight * rssi_std
 MIN_DIST = 0.5             # metres, avoid log10(0) near the AP
 
 RSSI_RED = -75             # dBm at or below this is full red
 RSSI_GREEN = -55           # dBm at or above this is full green (yellow is halfway between)
 MAP_RES = 0.05             # metres, pixel size of the rendered heat map
+MAP_PAD = 0.15             # metres, margin around the ESP32 rectangle so the ESP markers stay visible
 GP_LENGTH_SCALE = 0.5      # metres, starting guess for how far signal patterns extend (GP learns the real value)
 MAX_GAP = 0.6              # metres, blank out map areas further than this from any surveyed point
 
@@ -186,31 +190,7 @@ def surveyed_grid(res):
     return gx, gy, GX, GY, mask
 
 
-#--- Determine permanent placement of WiFi access point ---
-#Candidates and coverage targets are cells of the surveyed area (area-weighted, so places where the Pi
-#lingered don't count extra). Pick the spot that maximises the COVERAGE_PCTL-th percentile predicted
-#RSSI over the area - a robust worst case that a single far-off reading can't drag around.
-_, _, AX, AY, amask = surveyed_grid(GRID_RES)
-cells = np.c_[AX[amask], AY[amask]]
-dz = ROOM_HEIGHT - PI_HEIGHT
-low = np.empty(len(cells))
-mean = np.empty(len(cells))
-for j in range(0, len(cells), 500):
-    c = cells[j:j + 500]
-    d = np.sqrt((cells[None, :, 0] - c[:, None, 0])**2 + (cells[None, :, 1] - c[:, None, 1])**2 + dz**2)
-    pred = p0 - 10 * n_exp * np.log10(np.maximum(d, MIN_DIST))
-    low[j:j + 500] = np.percentile(pred, COVERAGE_PCTL, axis=1)
-    mean[j:j + 500] = pred.mean(axis=1)
-best = np.lexsort((-mean, -low))[0]
-
-x_position, y_position = cells[best]
-z_position = ROOM_HEIGHT
-print(f'Recommended AP placement: x={x_position:.2f}, y={y_position:.2f}, z={z_position:.2f} '
-      f'({100 - COVERAGE_PCTL}% of area at or above {low[best]:.1f} dBm, mean {mean[best]:.1f} dBm)')
-
-
-#--- Visual output: heat map of measured + inferred RSSI with AP placement ---
-#Each pixel = GP prediction, shown only inside the surveyed area.
+#--- Heat map grid: GP prediction for every pixel inside the surveyed area ---
 mx, my, GX, GY, mmask = surveyed_grid(MAP_RES)
 pix = np.c_[GX[mmask], GY[mmask]]
 vals, vals_std = predict_rssi(pix)
@@ -218,16 +198,51 @@ print(f'Heat map uncertainty: median {np.median(vals_std):.1f} dB, max {vals_std
 GZ = np.full(GX.shape, np.nan)
 GZ[mmask] = vals
 
+
+#--- Determine permanent placement of WiFi access point ---
+#Place the AP where the GP-predicted average RSSI is highest, i.e. the best-signal spot on the heat map.
+#Only spots inside the room (the rectangle the ESP32s mark out) and inside the surveyed area are
+#considered. The GP has already smoothed out single noisy readings, so one lucky reading can't win.
+anc = np.array(list(ANCHORS.values()), dtype=float)
+room_lo, room_hi = anc.min(axis=0), anc.max(axis=0)
+in_room = np.all((pix >= room_lo) & (pix <= room_hi), axis=1)
+if not in_room.any():
+    print('Warning: no surveyed area inside the ESP32 rectangle; searching the whole surveyed area')
+    in_room[:] = True
+score = np.where(in_room, vals - UNCERTAINTY_WEIGHT * vals_std, -np.inf)
+best = np.argmax(score)
+
+x_position, y_position = pix[best]
+z_position = ROOM_HEIGHT
+print(f'Recommended AP placement: x={x_position:.2f}, y={y_position:.2f}, z={z_position:.2f} '
+      f'(predicted {vals[best]:.1f} dBm +/- {vals_std[best]:.1f} dB; '
+      f'{(~in_room).mean():.0%} of surveyed area lies outside the ESP32 rectangle)')
+
+
+#--- Visual output: heat map of measured + inferred RSSI with AP placement ---
 rssi_cmap = LinearSegmentedColormap.from_list('rssi', ['#c0392b', '#e67e22', '#f1c40f', '#a4c639', '#27ae60'])
 rssi_cmap.set_bad('#f2f2f2')               # unsurveyed area
 
-fig, axp = plt.subplots(figsize=(8, 7))
+#Show only the room: blank out map pixels outside the ESP32 rectangle
+GZ[(GX < room_lo[0]) | (GX > room_hi[0]) | (GY < room_lo[1]) | (GY > room_hi[1])] = np.nan
+
+fig, axp = plt.subplots(figsize=(8, 7.5))
+axp.set_facecolor('#f2f2f2')               # unsurveyed parts of the room show grey
 im = axp.imshow(np.ma.masked_invalid(GZ), origin='lower', cmap=rssi_cmap, vmin=RSSI_RED, vmax=RSSI_GREEN,
                 extent=(mx[0], mx[-1], my[0], my[-1]), interpolation='bilinear')
 cbar = fig.colorbar(im, ax=axp, shrink=0.85, extend='both')
 cbar.set_label(f'{RSSI_COL} (dBm)')
 
 axp.scatter(xy[:, 0], xy[:, 1], s=8, c='#222222', alpha=0.5, linewidths=0, label='Measured positions')
+axp.add_patch(plt.Rectangle(room_lo, *(room_hi - room_lo), fill=False, ls='--', lw=1,
+                            ec='#555555', label='Room (ESP32 rectangle)'))
+axp.scatter(anc[:, 0], anc[:, 1], marker='^', s=110, c='#6a3d9a', edgecolors='white', linewidths=1,
+            zorder=5, label='ESP32')
+for name, (ex, ey) in ANCHORS.items():
+    right = ex > (room_lo[0] + room_hi[0]) / 2          # keep labels inside the room outline
+    top = ey > (room_lo[1] + room_hi[1]) / 2
+    axp.annotate(name, (ex, ey), xytext=(-6 if right else 6, -12 if top else 6), textcoords='offset points',
+                 ha='right' if right else 'left', fontsize=8, color='#6a3d9a')
 axp.scatter([x_position], [y_position], marker='*', s=420, c='#1f4e9c', edgecolors='white',
             linewidths=1.5, zorder=5, label='Recommended AP placement')
 axp.annotate(f'AP ({x_position:.2f}, {y_position:.2f}, {z_position:.2f} m)', (x_position, y_position),
@@ -236,8 +251,10 @@ axp.annotate(f'AP ({x_position:.2f}, {y_position:.2f}, {z_position:.2f} m)', (x_
 axp.set_title('WiFi signal strength heat map')
 axp.set_xlabel('x (m)')
 axp.set_ylabel('y (m)')
+axp.set_xlim(room_lo[0] - MAP_PAD, room_hi[0] + MAP_PAD)   # limit the map to the ESP32 placements
+axp.set_ylim(room_lo[1] - MAP_PAD, room_hi[1] + MAP_PAD)
 axp.set_aspect('equal')
-axp.legend(loc='upper left', fontsize=8, framealpha=0.9)
+axp.legend(loc='upper center', bbox_to_anchor=(0.5, -0.09), ncol=4, fontsize=8, frameon=False)
 fig.tight_layout()
 fig.savefig(HEATMAP_PATH, dpi=150)
 print(f'Saved heat map to {HEATMAP_PATH}')
